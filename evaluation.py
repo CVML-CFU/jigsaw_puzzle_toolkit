@@ -7,9 +7,39 @@ from sklearn.metrics import root_mean_squared_error
 
 from PIL import Image
 
+
+def geodesic_distance_deg(rot_a_deg, rot_b_deg, eps=0.0):
+    # eps=0: no gradients here, and eps>0 would turn a perfect rotation into ~0.03 degrees
+    """Geodesic distance (degrees, 0..180) between rotations given as angles in degrees.
+
+    Same formula as GeodesicLoss in geodesic_loss.py, arccos((tr(R_a R_b^T) - 1) / 2), with the
+    2D rotations written as 3x3 rotation matrices about the z axis. Plain numpy, so torch is not
+    needed. For planar rotations this equals the absolute wrapped angle difference.
+    """
+    a = np.radians(np.asarray(rot_a_deg, dtype=float))
+    b = np.radians(np.asarray(rot_b_deg, dtype=float))
+
+    def rot_z(t):
+        c, s = np.cos(t), np.sin(t)
+        R = np.zeros(t.shape + (3, 3))
+        R[..., 0, 0], R[..., 0, 1], R[..., 1, 0], R[..., 1, 1], R[..., 2, 2] = c, -s, s, c, 1
+        return R
+
+    R_diff = rot_z(a) @ np.swapaxes(rot_z(b), -1, -2)
+    traces = np.trace(R_diff, axis1=-2, axis2=-1)
+    return np.degrees(np.arccos(np.clip((traces - 1) / 2, -1 + eps, 1 - eps)))
+
+
 class Evaluation:
     def __init__(self):
         self._img_cache: dict[str, Image.Image] = {}
+        # filled by calculate_q_pos_best (evaluate() keeps its return values for compatibility):
+        self.best_anchor = None          # piece name of the anchor giving Q_pos_Best
+        self.q_pos_per_anchor = {}       # {piece name: Q_pos with that piece as anchor}
+        self.largest_piece = None        # anchor of Q_pos
+        # filled by evaluate(): sqrt(mean(geodesic^2)) over the non-anchor pieces (degrees). Same as RMSE (r)
+        # when no angle wraps around 0/360, so it stays comparable with RMSE (r) but is not fooled by -90 vs 270.
+        self.geodesic_rmse = None
         self.g_loss = GeodesicLoss(reduction='none')
         pass
 
@@ -22,6 +52,13 @@ class Evaluation:
 
     def evaluate(self, pieces, results, ground_truth, path_lists, transform_matrix, puzzle_info):
         """
+        Rotation convention: theta is COUNTER-CLOCKWISE (PIL Image.rotate), the same as the
+        compatibility (grid.py: scipy.ndimage.rotate(+theta)) and the solver. Checked with oracle
+        solutions: a ground truth rotated as a whole by 90 degrees scores Q_pos 0.906 this way and 0
+        with clockwise. NOTE: the solver's final_reconstruction_*.png (reconstruct_pil in
+        RL_puzzle_solver/new_code/utils/visualization_utils.py) rotates by -theta, so for 90/270
+        degrees those images show pieces turned the wrong way; they are not what the solver scored.
+
         pieces is a list of pieces to evaluate
         results and ground_truth are two dictionary with the following keys:
             - normalized piece id (just the number)
@@ -32,6 +69,7 @@ class Evaluation:
         ground_truth_org = ground_truth.copy()
 
         largest_piece = self.find_largest_fragment(pieces, path_lists)
+        self.largest_piece = largest_piece
         print(largest_piece)
 
         ground_truth, results = self.normalize_results_and_ground_truth(results, ground_truth, largest_piece)
@@ -40,11 +78,14 @@ class Evaluation:
 
         # for piece in pieces:
 
-        q_pos_best = self.calculate_q_pos_option2(pieces, results, ground_truth, path_lists)
+        # Q_pos_Best: best Q_pos over all choices of the anchor piece, computed from the original
+        # (not normalized) poses, because each anchor needs its own normalization.
+        q_pos_best = self.calculate_q_pos_best(pieces, results_org, ground_truth_org, path_lists)
         q_pos = self.calculate_q_pos(pieces, results, ground_truth, path_lists)
         rmse_values = self.calculate_rmse(pieces, results, ground_truth, path_lists, transform_matrix, puzzle_info)
-        geodesic_r = 0 #self.calculate_geodesic_loss_R(pieces, results, ground_truth, path_lists, transform_matrix, puzzle_info)
-        # 0 # TODO: calculate geodeisc loss (exists in github)
+        # mean geodesic rotation error (degrees), computed in calculate_rmse on the same aligned pieces
+        geodesic_r = rmse_values['geodesic_R']
+        self.geodesic_rmse = rmse_values['geodesic_RMSE']
 
         new_row = pd.DataFrame([{'object_name': 3, 'Q_pos': q_pos, 'Q_pos_Best': q_pos_best, \
                                 'RMSE_rot': rmse_values['RMSE_rot'],
@@ -114,7 +155,9 @@ class Evaluation:
         # RMSE according to "standard" knowledge
         # it may be different from the neurips paper
         ####
-        pxls_to_m_scale = transform_matrix[0][0]
+        # px -> mm only where the dataset has a physical scale (RePAIR 'transform');
+        # synthetic puzzles (polyomino-wikiart) have none -> mm column is NaN.
+        pxls_to_m_scale = transform_matrix[0][0] if transform_matrix else np.nan
         N = len(pieces)
 
         T_estimated = np.zeros((N-1, 2)) # 1 piece is the reference, so no error
@@ -127,14 +170,15 @@ class Evaluation:
 
         euclidean_distances_in_RL = np.linalg.norm(T_estimated - T_gt, axis=1, ord=2)               # these are the distances in our "resized" images
         if puzzle_info is not None:
-            euclidean_distances_in_px = euclidean_distances_in_RL * puzzle_info['rescaling_factor']     # these are distances in the pixel space (rendered one)
+            euclidean_distances_in_px = euclidean_distances_in_RL * puzzle_info.get('rescaling_factor', 1.0)  # pixel space of the rendered puzzle (no rescaling -> 1)
         else:
             euclidean_distances_in_px = euclidean_distances_in_RL
         euclidean_distances_in_mm = euclidean_distances_in_px * pxls_to_m_scale                     # these are distances in millimeters (real values)
         # the RMSE error between the distances and zero (if the T_estimated are exactly the T_gt, dists are zero!)
         RMSE_t_RL = root_mean_squared_error(euclidean_distances_in_RL, np.zeros((N-1,1)))
         RMSE_t_px = root_mean_squared_error(euclidean_distances_in_px, np.zeros((N-1,1)))
-        RMSE_t_mm = root_mean_squared_error(euclidean_distances_in_mm, np.zeros((N-1,1)))
+        RMSE_t_mm = (root_mean_squared_error(euclidean_distances_in_mm, np.zeros((N-1,1)))
+                     if np.isfinite(pxls_to_m_scale) else np.nan)
 
         # print("*" * 50)
         # print(f"Errors for {N-1} pieces")
@@ -199,11 +243,16 @@ class Evaluation:
 
         # print(f"RMSE R: \n\tlib: {RMSE_r}\n\told: {rmse_rot}")
 
-        # IDEA TO USE GEODESIC LOSS HERE
-        # breakpoint()
-        # geodesic_loss = self.g_loss()
+        # Geodesic distance between the estimated and ground-truth rotations (same pieces and the
+        # same alignment to the largest piece as above). Unlike RMSE_rot it wraps around, so
+        # 359 vs 1 degree is an error of 2 degrees, not 358.
+        geo = geodesic_distance_deg(R_estimated[:, 0], R_gt[:, 0]) if N > 1 else np.zeros(1)
+        geodesic_R = float(np.mean(geo))
+        geodesic_RMSE = float(np.sqrt(np.mean(geo ** 2)))   # wrapped counterpart of RMSE_rot
 
         rmse_values = {
+            'geodesic_R': geodesic_R,
+            'geodesic_RMSE': geodesic_RMSE,
             'RMSE_rot': RMSE_r % 360,
             'RMSE_translation_RL': RMSE_t_RL,
             'RMSE_translation_px': RMSE_t_px,
@@ -213,8 +262,34 @@ class Evaluation:
 
         return rmse_values
 
+    def calculate_q_pos_best(self, pieces, results, ground_truth, path_lists, log=False):
+        """Q_pos_Best = max over anchor pieces of Q_pos, where the solution is aligned to the ground
+        truth on that anchor (normalize_results_and_ground_truth) and the anchor is excluded from the
+        score, exactly as Q_pos does with the largest piece. So Q_pos_Best >= Q_pos, and a large gap
+        means that part of the puzzle is assembled correctly but not with respect to the largest piece.
+
+        `results` / `ground_truth`: the ORIGINAL (not normalized) poses {piece: [x, y, theta]}."""
+        q_pos_pieces = np.zeros(len(pieces))
+        for i, anchor in enumerate(pieces):
+            gt_a, res_a = self.normalize_results_and_ground_truth(dict(results), dict(ground_truth), anchor)
+            q_pos_pieces[i] = self.calculate_q_pos(pieces, res_a, gt_a, path_lists, log=log, anchor=anchor)
+            if log:
+                print(f"Q_pos with anchor {anchor}: {q_pos_pieces[i]}")
+        id_best = int(np.nanargmax(q_pos_pieces))
+        self.best_anchor = pieces[id_best]
+        self.q_pos_per_anchor = {pid: float(v) for pid, v in zip(pieces, q_pos_pieces)}
+        print(f"BEST Q_pos score: {q_pos_pieces[id_best]} with reference piece {pieces[id_best]} ")
+        return float(q_pos_pieces[id_best])
+
     def calculate_q_pos_option2(self, pieces, results, ground_truth, path_lists, log=False, debug=False):
         """
+        DEPRECATED (no callers): wrong when the reference piece's rotation differs from the ground
+        truth. It rotates only the solution canvases with Image.rotate(expand=True, center=...),
+        which also shifts and grows the canvas, so pieces are cut and mis-registered against the
+        (unrotated) ground-truth canvases: false overlaps (puzzle_0000098: 0.43 instead of 0.30) and
+        missed partial solutions (0 instead of 0.43 in synthetic tests). Use calculate_q_pos_best.
+        Kept only to reproduce old numbers.
+
            Calculates the score of the placement of the pieces on the shared canvas.
 
            ::param pieces_dir: the directory containing the pieces
@@ -345,8 +420,10 @@ class Evaluation:
         print(f"BEST Q_pos score: {q_pos_best} with reference piece {pieces[id_best]} ")
         return q_pos_best
 
-    def calculate_q_pos(self, pieces, results, ground_truth, path_lists, log=False, debug=False):
+    def calculate_q_pos(self, pieces, results, ground_truth, path_lists, log=False, debug=False, anchor=None):
         """
+           anchor: piece the poses were normalized to (default: the largest piece); it is excluded
+           from the score. Q_pos itself always uses the largest piece.
            Calculates the score of the placement of the pieces on the shared canvas.
 
            ::param pieces_dir: the directory containing the pieces
@@ -363,7 +440,8 @@ class Evaluation:
         shared_canvas_width, shared_canvas_height = self.calculate_shared_canvas_size(pieces, transformations_df,
                                                                                  gt_transformations_df, path_lists)
 
-        additional_transformation = self.get_transformation_for_largest_piece(pieces, transformations_df, gt_transformations_df, path_lists)
+        additional_transformation = self.get_transformation_for_largest_piece(pieces, transformations_df, gt_transformations_df,
+                                                                              path_lists, largest_piece=anchor)
 
         additional_x = additional_x_for_gt = additional_y = additional_y_for_gt = 0
         if additional_transformation['x'] < 0:

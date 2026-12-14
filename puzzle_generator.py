@@ -514,7 +514,7 @@ class PuzzleGenerator:
                 mask_k = self.region_mat == k
                 overlap = np.sum(cv2.dilate(mask_i.astype(np.uint8), self.dilation_kernel) * cv2.dilate(mask_k.astype(np.uint8), self.dilation_kernel))
                 if overlap > self.minimum_overlap_for_adjacency: 
-                    self.gt['adjacency'].append([j, k])
+                    self.gt['adjacency'].append([j, k - self.start_from])   # FIX 2026-12: k is a region label, not a piece index
                 # else:
                 # plt.subplot(131); plt.imshow(mask_i)
                 # plt.subplot(132); plt.imshow(mask_k)
@@ -644,7 +644,7 @@ class PuzzleGenerator:
                 mask_k = self.region_mat == k
                 overlap = np.sum(cv2.dilate(mask_i.astype(np.uint8), self.dilation_kernel) * cv2.dilate(mask_k.astype(np.uint8), self.dilation_kernel))
                 if overlap > self.minimum_overlap_for_adjacency: 
-                    self.gt['adjacency'].append([j, k])
+                    self.gt['adjacency'].append([j, k - self.start_from])   # FIX 2026-12: k is a region label, not a piece index
             if len(self.img.shape) > 2: 
                 image_i = self.img * np.repeat(mask_i, self.img.shape[2]).reshape(self.img.shape)
             else:
@@ -691,10 +691,7 @@ class PuzzleGenerator:
             if verbosity > 3:
                 print(f"Will extract image_i[{y0}:{y1}, {x0}:{x1}] with shape: {image_i[y0:y1+1, x0:x1+1].shape}")
                 print(f"Will paste in image_i[{y0c}:{y1c}, {x0c}:{x1c}] (center in {center_i}, shape: {centered_img[y0c:y1c, x0c:x1c].shape})")
-            try:
-                centered_img[y0c:y1c, x0c:x1c] = image_i[y0:y1+1, x0:x1+1]
-            except:
-                breakpoint()
+            centered_img[y0c:y1c, x0c:x1c] = image_i[y0:y1+1, x0:x1+1]
             centered_mask[y0c:y1c, x0c:x1c] = mask_i[y0:y1+1, x0:x1+1]
             centered_poly = get_polygon(centered_mask)
             centered_poly = shapely.affinity.translate(centered_poly, xoff=0, yoff=0)
@@ -764,23 +761,28 @@ class PuzzleGenerator:
             y0c = self.pieces[p_name]['y0c']
             y1c = self.pieces[p_name]['y1c']
 
-            try:
-                if verbosity > 3:
-                    print(f"taking centered_image[{from_idx[1]}:{to_idx[1]}, {from_idx[0]}:{to_idx[0]}] with shape ({self.pieces[p_name]['centered_image'][from_idx[1]:to_idx[1], from_idx[0]:to_idx[0], ::-1].shape})")
-                    print(f"into squared_image with shape ({squared_img[:, :, :3].shape})")
-                squared_img[:, :, :3] = self.pieces[p_name]['centered_image'][from_idx[1]:to_idx[1], from_idx[0]:to_idx[0], ::-1]
-                squared_img[:,:,3] = np.sum(squared_img[:,:,:3], axis=2) > 0
-                squared_mask = self.pieces[p_name]['centered_mask'][from_idx[0]:to_idx[0], from_idx[1]:to_idx[1]]
-            except:
-                row_start2 = (self.sq_size - square_side) // 2
-                col_start2 = (self.sq_size - square_side) // 2
-                if verbosity > 3:
-                    print(f"taking centered_image of size {self.pieces[p_name]['centered_image'].shape}")
-                    print(f"into squared_image[{row_start2}:{row_start2+square_side}, {col_start2}:{col_start2 + square_side}] with shape ({square_side}, {square_side}) ")
-                squared_img[row_start2:row_start2 + square_side, col_start2:col_start2 + square_side, :3] = self.pieces[p_name]['centered_image']
-                squared_img[:,:,3] = np.sum(squared_img[:,:,:3], axis=2) > 0
-                squared_mask = squared_img[:,:,3] #self.pieces[p_name]['centered_mask'][from_idx[0]:to_idx[0], from_idx[1]:to_idx[1]]
-            
+            # Cut (or pad) the square_side x square_side centered image to the final sq_size x sq_size canvas,
+            # keeping the same centre. Both sizes are odd, so the offset d is an exact integer.
+            # FIX 2026-12: the previous version sliced centered_image[floor(c - sq/2):...], which for
+            # sq_size == square_side + 2 gave a 1-pixel slice that numpy silently broadcast over the whole
+            # canvas (empty pieces, 1x1 masks), and for larger sq_size fell into an `except` branch that
+            # skipped the BGR -> RGB flip (pieces saved with swapped channels). Only XS/S puzzles were affected.
+            d = (square_side - self.sq_size) // 2
+            src_img = self.pieces[p_name]['centered_image'][:, :, ::-1]   # BGR (cv2.imread) -> RGB (plt.imsave)
+            src_mask = self.pieces[p_name]['centered_mask']
+            squared_mask = np.zeros((self.sq_size, self.sq_size))
+            if verbosity > 3:
+                print(f"square_side {square_side}, sq_size {self.sq_size}, offset {d} ({'crop' if d >= 0 else 'pad'})")
+            if d >= 0:   # the final canvas is smaller: crop the centre
+                squared_img[:, :, :3] = src_img[d:d + self.sq_size, d:d + self.sq_size]
+                squared_mask[:, :] = src_mask[d:d + self.sq_size, d:d + self.sq_size]
+            else:        # the final canvas is larger: paste in the centre
+                squared_img[-d:-d + square_side, -d:-d + square_side, :3] = src_img
+                squared_mask[-d:-d + square_side, -d:-d + square_side] = src_mask
+            # alpha = piece mask (FIX 2026-12: was rgb > 0, which made pure-black pixels inside a piece transparent)
+            squared_img[:, :, 3] = squared_mask > 0
+            assert squared_mask.sum() == src_mask.sum() > 0, f"{p_name}: piece lost while cutting to sq_size"
+
             # we remove the offset in the centered polygon to get it aligned
             xoffset = - (self.img.shape[1]-self.sq_size) / 2 - parameters['monomino_square_size'] / 2  # half of the distance from the square to the shape of the image!
             yoffset = - (self.img.shape[0]-self.sq_size) / 2 - parameters['monomino_square_size'] / 2 
