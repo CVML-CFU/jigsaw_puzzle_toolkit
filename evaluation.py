@@ -3,6 +3,8 @@ import numpy as np
 import math
 from sklearn.metrics import root_mean_squared_error
 
+# from geodesic_loss import GeodesicLoss
+
 from PIL import Image
 
 
@@ -38,6 +40,7 @@ class Evaluation:
         # filled by evaluate(): sqrt(mean(geodesic^2)) over the non-anchor pieces (degrees). Same as RMSE (r)
         # when no angle wraps around 0/360, so it stays comparable with RMSE (r) but is not fooled by -90 vs 270.
         self.geodesic_rmse = None
+        self.g_loss = GeodesicLoss(reduction='none')
         pass
 
     def _get_img(self, pid: str, path_lists: dict[str, str]) -> Image.Image:
